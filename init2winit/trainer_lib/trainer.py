@@ -30,6 +30,9 @@ def _get_param_key(path, leaf):
   Optax state trees wrap parameter-shaped state dicts (such as `mu` and `nu` in
   Adam/NAdamW) inside outer tuples (`SequenceKey`) and namedtuples
   (`GetAttrKey`), while preserving the inner parameter `DictKey` path.
+  `optax.partition` / `optax.multi_transform` also wraps sub-optimizer states in
+  `PartitionState(inner_states={group: state})`, whose group `DictKey` must be
+  skipped so partitioned states still match their parameter shardings.
   Matching both the `DictKey` path and tensor shape ensures that
   coordinate-aligned state tensors inherit the parameter's `NamedSharding`,
   while factored, reduced, or scalar state leaves at the same parameter key path
@@ -44,8 +47,19 @@ def _get_param_key(path, leaf):
   Returns:
     A tuple `(dict_path, shape)` of `DictKey` entries and the leaf's shape.
   """
-  dict_path = tuple(k for k in path if isinstance(k, jax.tree_util.DictKey))
-  return (dict_path, getattr(leaf, 'shape', None))
+  dict_keys = []
+  skip_next_dict_key = False
+  for k in path:
+    if isinstance(k, jax.tree_util.GetAttrKey) and k.name == 'inner_states':
+      skip_next_dict_key = True
+      continue
+    if skip_next_dict_key and isinstance(k, jax.tree_util.DictKey):
+      skip_next_dict_key = False
+      continue
+    skip_next_dict_key = False
+    if isinstance(k, jax.tree_util.DictKey):
+      dict_keys.append(k)
+  return (tuple(dict_keys), getattr(leaf, 'shape', None))
 
 
 class Trainer(base_trainer.BaseTrainer):
