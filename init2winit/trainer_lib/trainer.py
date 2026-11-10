@@ -30,6 +30,9 @@ def _get_param_key(path, leaf):
   Optax state trees wrap parameter-shaped state dicts (such as `mu` and `nu` in
   Adam/NAdamW) inside outer tuples (`SequenceKey`) and namedtuples
   (`GetAttrKey`), while preserving the inner parameter `DictKey` path.
+  `optax.partition` / `optax.multi_transform` also wraps sub-optimizer states in
+  `PartitionState(inner_states={group: state})`, whose group `DictKey` must be
+  skipped so partitioned states still match their parameter shardings.
   Matching both the `DictKey` path and tensor shape ensures that
   coordinate-aligned state tensors inherit the parameter's `NamedSharding`,
   while factored, reduced, or scalar state leaves at the same parameter key path
@@ -44,8 +47,67 @@ def _get_param_key(path, leaf):
   Returns:
     A tuple `(dict_path, shape)` of `DictKey` entries and the leaf's shape.
   """
-  dict_path = tuple(k for k in path if isinstance(k, jax.tree_util.DictKey))
-  return (dict_path, getattr(leaf, 'shape', None))
+  dict_keys = []
+  for i, k in enumerate(path):
+    prev = path[i - 1] if i > 0 else None
+    is_partition_group_key = (
+        isinstance(prev, jax.tree_util.GetAttrKey)
+        and prev.name == 'inner_states'
+    )
+    if isinstance(k, jax.tree_util.DictKey) and not is_partition_group_key:
+      dict_keys.append(k)
+  return (tuple(dict_keys), getattr(leaf, 'shape', None))
+
+
+def get_optimizer_state_sharding(
+    unreplicated_params,
+    params_sharding,
+    unreplicated_optimizer_state,
+    mesh,
+):
+  """Computes NamedShardings for optimizer state matching parameter shardings.
+
+  Optimizer-state leaves matching a non-replicated parameter leaf's key path and
+  shape inherit that parameter's sharding. `CpuOffloaded` leaves map to `None`,
+  already-sharded `jax.Array` leaves retain their existing `NamedSharding`, and
+  all other leaves fall back to replicated sharding across `mesh`.
+
+  Args:
+    unreplicated_params: Unreplicated model parameter pytree.
+    params_sharding: Pytree of shardings matching `unreplicated_params`.
+    unreplicated_optimizer_state: Unreplicated optimizer state pytree.
+    mesh: Target JAX device mesh.
+
+  Returns:
+    A pytree of shardings with the same structure as
+    `unreplicated_optimizer_state`.
+  """
+  replicated_sharding = NamedSharding(mesh, P())
+  sharded_param_by_key = {}
+  param_leaves_with_path, _ = jax.tree_util.tree_flatten_with_path(
+      unreplicated_params
+  )
+  sharding_leaves = jax.tree_util.tree_leaves(params_sharding)
+  for (param_path, param_leaf), p_sharding in zip(
+      param_leaves_with_path, sharding_leaves
+  ):
+    if isinstance(p_sharding, NamedSharding) and p_sharding.spec != P():
+      sharded_param_by_key[_get_param_key(param_path, param_leaf)] = p_sharding
+
+  def _get_sharding(opt_path, x):
+    """Returns the sharding for the given pytree node."""
+    if isinstance(x, data_utils.CpuOffloaded):
+      return None
+    if isinstance(x, jax.Array) and isinstance(x.sharding, NamedSharding):
+      return x.sharding
+    return sharded_param_by_key.get(
+        _get_param_key(opt_path, x), replicated_sharding
+    )
+
+  return jax.tree_util.tree_map_with_path(
+      _get_sharding,
+      unreplicated_optimizer_state,
+  )
 
 
 class Trainer(base_trainer.BaseTrainer):
@@ -141,33 +203,11 @@ class Trainer(base_trainer.BaseTrainer):
         unreplicated_params, self._mesh, params_sharding
     )
 
-    replicated_sharding = NamedSharding(self._mesh, P())
-    sharded_param_by_key = {}
-    param_leaves_with_path, _ = jax.tree_util.tree_flatten_with_path(
-        unreplicated_params
-    )
-    sharding_leaves = jax.tree_util.tree_leaves(params_sharding)
-    for (param_path, param_leaf), p_sharding in zip(
-        param_leaves_with_path, sharding_leaves
-    ):
-      if isinstance(p_sharding, NamedSharding) and p_sharding.spec != P():
-        sharded_param_by_key[_get_param_key(param_path, param_leaf)] = (
-            p_sharding
-        )
-
-    def _get_sharding(opt_path, x):
-      """Returns the sharding for the given pytree node."""
-      if isinstance(x, data_utils.CpuOffloaded):
-        return None
-      if isinstance(x, jax.Array) and isinstance(x.sharding, NamedSharding):
-        return x.sharding
-      return sharded_param_by_key.get(
-          _get_param_key(opt_path, x), replicated_sharding
-      )
-
-    optimizer_state_sharding = jax.tree_util.tree_map_with_path(
-        _get_sharding,
+    optimizer_state_sharding = get_optimizer_state_sharding(
+        unreplicated_params,
+        params_sharding,
         unreplicated_optimizer_state,
+        self._mesh,
     )
 
     _, optimizer_state = data_utils.shard_pytree(
