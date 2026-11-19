@@ -25,6 +25,8 @@ from absl import flags
 from absl.testing import absltest
 from absl.testing import parameterized
 from flax import linen as nn
+from init2winit import base_callback
+from init2winit import callbacks
 from init2winit import hyperparameters
 from init2winit import utils
 from init2winit.dataset_lib import data_utils
@@ -1200,6 +1202,74 @@ class TrainerTest(parameterized.TestCase):
         epoch_reports[-1][early_stopping_target_name],
         early_stopping_target_value,
     )
+
+  def test_run_eval_callbacks_param_routing(self):
+    """Tests eval_params routing based on callback use_eval_params."""
+    self.assertTrue(callbacks.get_callback('mt').use_eval_params)
+    self.assertFalse(
+        callbacks.get_callback('gradient_statistics').use_eval_params
+    )
+
+    class _EvalParamsCallback(base_callback.BaseCallBack):
+      use_eval_params = True
+
+      def __init__(self):
+        self.seen_params = None
+
+      def run_eval(self, params, batch_stats, optimizer_state, global_step):
+        del batch_stats, optimizer_state, global_step
+        self.seen_params = params
+        return {'eval_cb': float(params['w'])}
+
+    class _TrainParamsCallback(base_callback.BaseCallBack):
+
+      def __init__(self):
+        self.seen_params = None
+
+      def run_eval(self, params, batch_stats, optimizer_state, global_step):
+        del batch_stats, optimizer_state, global_step
+        self.seen_params = params
+        return {'train_cb': float(params['w'])}
+
+    class _LegacyCallback:
+
+      def __init__(self):
+        self.seen_params = None
+
+      def run_eval(self, params, batch_stats, optimizer_state, global_step):
+        del batch_stats, optimizer_state, global_step
+        self.seen_params = params
+        return {'legacy_cb': float(params['w'])}
+
+    eval_cb = _EvalParamsCallback()
+    train_cb = _TrainParamsCallback()
+    legacy_cb = _LegacyCallback()
+
+    t = trainer.Trainer.__new__(trainer.Trainer)
+    # pylint: disable=protected-access
+    t._params = {'w': 1.0}
+    t._batch_stats = None
+    t._optimizer_state = None
+    t._global_step = 10
+    t._eval_callbacks = [eval_cb, train_cb, legacy_cb]
+
+    report = {}
+    t._run_eval_callbacks(report, eval_params={'w': 2.0})
+    self.assertEqual(eval_cb.seen_params, {'w': 2.0})
+    self.assertEqual(train_cb.seen_params, {'w': 1.0})
+    self.assertEqual(legacy_cb.seen_params, {'w': 1.0})
+    self.assertEqual(
+        report, {'eval_cb': 2.0, 'train_cb': 1.0, 'legacy_cb': 1.0}
+    )
+
+    fallback_report = {}
+    t._run_eval_callbacks(fallback_report)
+    self.assertEqual(eval_cb.seen_params, {'w': 1.0})
+    self.assertEqual(fallback_report['eval_cb'], 1.0)
+
+    with self.assertRaisesRegex(ValueError, 'collision'):
+      t._run_eval_callbacks({'eval_cb': 0.0}, eval_params={'w': 2.0})
+    # pylint: enable=protected-access
 
 
 if __name__ == '__main__':

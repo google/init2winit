@@ -73,6 +73,7 @@ class MTEvaluationCallback(base_callback.BaseCallBack):
   """Runs evals on MT models with datasets/params different than in training."""
 
   inference_manager_class = inference.InferenceManager
+  use_eval_params = True
 
   def __init__(
       self,

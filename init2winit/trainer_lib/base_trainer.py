@@ -417,18 +417,24 @@ class BaseTrainer(metaclass=abc.ABCMeta):
       eval_callbacks.append(eval_callback)
     return eval_callbacks
 
-  def _run_eval_callbacks(self, report):
+  def _run_eval_callbacks(self, report, eval_params=None):
     """Runs all registered evaluation callbacks and updates the report."""
     for eval_callback in self._eval_callbacks:
+      if eval_params is not None and getattr(
+          eval_callback, 'use_eval_params', False
+      ):
+        params = eval_params
+      else:
+        params = self._params
       callback_metrics = eval_callback.run_eval(
-          self._params,
+          params,
           self._batch_stats,
           self._optimizer_state,
           self._global_step,
       )
       if set(callback_metrics.keys()).intersection(set(report.keys())):
         raise ValueError(
-            'There was a collision between the callback'
+            'There was a collision between the callback '
             'metrics and the standard eval metrics keys'
         )
       report.update(callback_metrics)
@@ -551,7 +557,7 @@ class BaseTrainer(metaclass=abc.ABCMeta):
         self.finalize_batch_fn,
         eval_rng=eval_rng,
     )
-    self._run_eval_callbacks(report)
+    self._run_eval_callbacks(report, eval_params)
     if save:
       self._save()
     steps_since_last_eval = self._global_step - self._prev_eval_step
