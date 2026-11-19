@@ -25,6 +25,8 @@ from absl import flags
 from absl.testing import absltest
 from absl.testing import parameterized
 from flax import linen as nn
+from init2winit import base_callback
+from init2winit import callbacks
 from init2winit import hyperparameters
 from init2winit import utils
 from init2winit.dataset_lib import data_utils
@@ -34,6 +36,7 @@ from init2winit.init_lib import initializers
 from init2winit.model_lib import base_model
 from init2winit.model_lib import metrics
 from init2winit.model_lib import models
+from init2winit.trainer_lib import base_trainer
 from init2winit.trainer_lib import trainer
 from init2winit.trainer_lib import trainer_utils
 from init2winit.trainer_lib import training_algorithm
@@ -1200,6 +1203,139 @@ class TrainerTest(parameterized.TestCase):
         epoch_reports[-1][early_stopping_target_name],
         early_stopping_target_value,
     )
+
+  def test_callback_registries(self):
+    """Tests eval and diagnostic callback registries and guards."""
+    mt_cls = callbacks.get_eval_callback('mt')
+    self.assertTrue(issubclass(mt_cls, base_callback.BaseCallBack))
+    self.assertEqual(mt_cls.__name__, 'MTEvaluationCallback')
+
+    diag_cls = callbacks.get_diagnostic_callback('gradient_statistics')
+    self.assertTrue(issubclass(diag_cls, base_callback.BaseCallBack))
+    self.assertEqual(diag_cls.__name__, 'GradientStatisticsCallback')
+    with self.assertRaisesRegex(ValueError, 'diagnostic_callback_configs'):
+      callbacks.get_eval_callback('gradient_statistics')
+
+    with self.assertRaisesRegex(ValueError, 'callback_configs'):
+      callbacks.get_diagnostic_callback('mt')
+
+    with self.assertRaisesRegex(ValueError, 'Unrecognized eval callback'):
+      callbacks.get_eval_callback('nonexistent')
+    with self.assertRaisesRegex(ValueError, 'Unrecognized diagnostic callback'):
+      callbacks.get_diagnostic_callback('nonexistent')
+
+  def test_register_eval_and_diagnostic_callbacks(self):
+    """Tests eval/diagnostic callback registration and conflict guards."""
+    # pylint: disable=protected-access
+    saved_eval = dict(callbacks._EVAL_CALLBACKS)
+    saved_diag = dict(callbacks._DIAGNOSTIC_CALLBACKS)
+
+    def _restore():
+      callbacks._EVAL_CALLBACKS.clear()
+      callbacks._EVAL_CALLBACKS.update(saved_eval)
+      callbacks._DIAGNOSTIC_CALLBACKS.clear()
+      callbacks._DIAGNOSTIC_CALLBACKS.update(saved_diag)
+
+    # pylint: enable=protected-access
+    self.addCleanup(_restore)
+
+    class _CustomEvalCallback(base_callback.BaseCallBack):
+      pass
+
+    class _CustomDiagnosticCallback(base_callback.BaseCallBack):
+      pass
+
+    callbacks.register_eval_callbacks({'custom_eval': _CustomEvalCallback})
+    callbacks.register_diagnostic_callbacks(
+        {'custom_diag': _CustomDiagnosticCallback}
+    )
+    self.assertIs(
+        callbacks.get_eval_callback('custom_eval'), _CustomEvalCallback
+    )
+    self.assertIs(
+        callbacks.get_diagnostic_callback('custom_diag'),
+        _CustomDiagnosticCallback,
+    )
+    # Deprecated compatibility aliases.
+    # pylint: disable=protected-access
+    self.assertIs(callbacks._ALL_CALLBACKS, callbacks._EVAL_CALLBACKS)
+    # pylint: enable=protected-access
+    self.assertIs(callbacks.get_callback('custom_eval'), _CustomEvalCallback)
+    self.assertIs(
+        callbacks.get_callback('custom_diag'), _CustomDiagnosticCallback
+    )
+
+    with self.assertRaisesRegex(ValueError, 'diagnostic_callback_configs'):
+      callbacks.get_eval_callback('custom_diag')
+    with self.assertRaisesRegex(ValueError, 'callback_configs'):
+      callbacks.get_diagnostic_callback('custom_eval')
+    with self.assertRaisesRegex(ValueError, 'conflict with diagnostic'):
+      callbacks.register_eval_callbacks({'custom_diag': _CustomEvalCallback})
+    with self.assertRaisesRegex(ValueError, 'conflict with eval'):
+      callbacks.register_diagnostic_callbacks(
+          {'custom_eval': _CustomDiagnosticCallback}
+      )
+
+  def test_normalize_callback_configs(self):
+    """Tests callback config normalization for None, dict, ConfigDict, list."""
+    # pylint: disable=protected-access
+    normalize = base_trainer._normalize_callback_configs
+    # pylint: enable=protected-access
+    self.assertEqual(normalize(None), [])
+    bare_dict = {'callback_name': 'mt'}
+    self.assertEqual(normalize(bare_dict), [bare_dict])
+    cfg = config_dict.ConfigDict({'callback_name': 'mt'})
+    self.assertEqual(normalize(cfg), [cfg])
+    cfg_list = [{'callback_name': 'mt'}, {'callback_name': 'mt'}]
+    self.assertEqual(normalize(cfg_list), cfg_list)
+    self.assertEqual(normalize(tuple(cfg_list)), cfg_list)
+
+  def test_eval_and_diagnostic_callbacks_param_routing(self):
+    """Tests eval callbacks get eval_params and diagnostic get self._params."""
+
+    class _RecordingCallback:
+
+      def __init__(self, key):
+        self.key = key
+        self.seen_params = None
+
+      def run_eval(self, params, batch_stats, optimizer_state, global_step):
+        del batch_stats, optimizer_state, global_step
+        self.seen_params = params
+        return {self.key: float(params['w'])}
+
+    eval_cb = _RecordingCallback('eval_cb')
+    diag_cb = _RecordingCallback('diag_cb')
+
+    t = trainer.Trainer.__new__(trainer.Trainer)
+    # pylint: disable=protected-access
+    t._params = {'w': 1.0}
+    t._batch_stats = None
+    t._optimizer_state = None
+    t._global_step = 10
+    t._eval_callbacks = [eval_cb]
+    t._diagnostic_callbacks = [diag_cb]
+
+    report = {}
+    t._run_eval_callbacks(report, eval_params={'w': 2.0})
+    t._run_diagnostic_callbacks(report)
+    self.assertEqual(eval_cb.seen_params, {'w': 2.0})
+    self.assertEqual(diag_cb.seen_params, {'w': 1.0})
+    self.assertEqual(report, {'eval_cb': 2.0, 'diag_cb': 1.0})
+
+    with self.assertRaisesRegex(ValueError, 'collision'):
+      t._run_eval_callbacks({'eval_cb': 0.0}, eval_params={'w': 2.0})
+    with self.assertRaisesRegex(ValueError, 'collision'):
+      t._run_diagnostic_callbacks({'diag_cb': 0.0})
+
+    t._callback_configs = [{'callback_name': 'gradient_statistics'}]
+    with self.assertRaisesRegex(ValueError, 'diagnostic_callback_configs'):
+      t._setup_eval_callbacks(jax.random.PRNGKey(0))
+
+    t._diagnostic_callback_configs = [{'callback_name': 'mt'}]
+    with self.assertRaisesRegex(ValueError, 'callback_configs'):
+      t._setup_diagnostic_callbacks(jax.random.PRNGKey(0))
+    # pylint: enable=protected-access
 
 
 if __name__ == '__main__':
