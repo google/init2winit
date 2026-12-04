@@ -18,7 +18,6 @@
 import operator
 
 from flax.core import freeze
-from init2winit.hessian.precondition import make_diag_preconditioner
 from init2winit.model_lib import model_utils
 from init2winit.optimizer_lib import utils as optimizer_utils
 from init2winit.utils import total_tree_norm_l2
@@ -41,8 +40,6 @@ DEFAULT_CONFIG = ConfigDict({
     'enable_all_batch_stats_norms': False,
     'enable_update_norm': False,
     'enable_update_norms': False,
-    'enable_preconditioner_normsq': False,
-    'enable_semip_grad_normsq': False,
     'enable_ema': False,
     'optstate_sumsq_fields': [],
     'optstate_sumsq_param_wise_fields': [],
@@ -123,16 +120,6 @@ def make_training_metrics(num_train_steps, hps, **config_overrides):
         as params but with each leaf a jnp array of length num_time_steps
         containing the time series of the sum of this optstate field for this
         parameter.
-    - enable_preconditioner_normsq (bool): if true, the metrics state will have
-        a field "preconditioner_normsq" which is a jnp array of length
-        num_train_steps containing a time series of the squared L2 norm of the
-        preconditioner.  Adaptive optimizers only.  See the function
-        make_diag_preconditioner() in hessian/precondition.py for more
-        info on which optimizers are supported.
-    - enable_semip_grad_normsq (bool): if true, the metrics state will have
-        a field "semip_grad_normsq" which is a jnp array of length
-        num_train_steps containing a time series of the squared L2 norm of the
-        "semi-preconditioned" gradient.  Adaptive optimizers only.
     - enable_grafting_norms (bool): if true, the metrics state will have two
         fields "mag_norms" and "dir_norms" which are pytrees in the shape of the
         model params whose leaves are jnp arrays of length num_train_steps. This
@@ -154,6 +141,7 @@ def make_training_metrics(num_train_steps, hps, **config_overrides):
     summarize_fn: (function): summarizes the training metrics state
   """
 
+  del hps
   config = ConfigDict(DEFAULT_CONFIG)
   config.update(config_overrides)
 
@@ -223,10 +211,6 @@ def make_training_metrics(num_train_steps, hps, **config_overrides):
           field_name: jax.tree.map(lambda x: jnp.zeros(num_train_steps), params)
           for field_name in config['optstate_sum_param_wise_fields']
       }
-    if config['enable_preconditioner_normsq']:
-      metrics_state['preconditioner_normsq'] = jnp.zeros(num_train_steps)
-    if config['enable_semip_grad_normsq']:
-      metrics_state['semip_grad_normsq'] = jnp.zeros(num_train_steps)
     if config['enable_grafting_norms']:
       metrics_state['mag_norms'] = jax.tree.map(
           lambda x: jnp.zeros(num_train_steps), params
@@ -420,31 +404,6 @@ def make_training_metrics(num_train_steps, hps, **config_overrides):
                 field_sums,
                 step,
             )
-        )
-    if (
-        config['enable_preconditioner_normsq']
-        or config['enable_semip_grad_normsq']
-    ):
-      preconditioner = freeze(
-          make_diag_preconditioner(
-              hps['optimizer'],
-              hps['opt_hparams'],
-              optimizer_state,
-              ConfigDict({}),
-          )
-      )
-      if config['enable_preconditioner_normsq']:
-        normsq = total_tree_norm_sql2(preconditioner)
-        next_metrics_state['preconditioner_normsq'] = (
-            metrics_state['preconditioner_normsq'].at[step].set(normsq)
-        )
-      if config['enable_semip_grad_normsq']:
-        semip_grad = jax.tree.map(
-            lambda g, p: g / (p**0.5), grad, preconditioner
-        )
-        semip_grad_normsq = total_tree_norm_sql2(semip_grad)
-        next_metrics_state['semip_grad_normsq'] = (
-            metrics_state['semip_grad_normsq'].at[step].set(semip_grad_normsq)
         )
     if config['enable_grafting_norms']:
       mag_norm = optimizer_utils.extract_field(optimizer_state, 'mag_norm')

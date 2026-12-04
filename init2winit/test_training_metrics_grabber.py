@@ -20,7 +20,6 @@
 from absl import flags
 from absl.testing import absltest
 from flax.core import freeze
-from init2winit.hessian.precondition import make_diag_preconditioner
 from init2winit.shared_test_utilities import pytree_equal
 from init2winit.training_metrics_grabber import make_training_metrics
 from init2winit.utils import total_tree_norm_l2
@@ -491,71 +490,6 @@ class TrainingMetricsGrabberTest(absltest.TestCase):
     self.assertEqual(
         updated_metrics_state['optstate_sum']['nu'][1],
         total_tree_sum(self.mock_nu1),
-    )
-
-  def test_update_precondition(self):
-    """Test that precondition metrics are computed correctly."""
-    optimizer = 'adam'
-    opt_hparams = ConfigDict({'beta1': 0.9, 'beta2': 0.999, 'epsilon': 1e-8})
-
-    init_fn, update_fn, _ = make_training_metrics(
-        self.num_train_steps,
-        ConfigDict({'optimizer': optimizer, 'opt_hparams': opt_hparams}),
-        enable_preconditioner_normsq=True,
-        enable_semip_grad_normsq=True,
-    )
-    initial_metrics_state = init_fn(self.mock_params0, self.mock_batch_stats)
-    updated_metrics_state = update_fn(
-        initial_metrics_state,
-        0,
-        self.mock_cost0,
-        self.mock_grad1,
-        self.mock_params0,
-        self.mock_params1,
-        self.mock_optimizer_state0,
-        self.mock_batch_stats,
-    )
-    updated_metrics_state = update_fn(
-        updated_metrics_state,
-        1,
-        self.mock_cost1,
-        self.mock_grad2,
-        self.mock_params1,
-        self.mock_params2,
-        self.mock_optimizer_state1,
-        self.mock_batch_stats,
-    )
-
-    pre0 = make_diag_preconditioner(
-        optimizer, opt_hparams, self.mock_optimizer_state0, ConfigDict({})
-    )
-    semip_grad_0 = jax.tree.map(
-        lambda g, p: g / (p**0.5), self.mock_grad1, pre0
-    )
-
-    pre1 = make_diag_preconditioner(
-        optimizer, opt_hparams, self.mock_optimizer_state1, ConfigDict({})
-    )
-    semip_grad_1 = jax.tree.map(
-        lambda g, p: g / (p**0.5), self.mock_grad2, pre1
-    )
-
-    self.assertEqual(
-        updated_metrics_state['preconditioner_normsq'][0],
-        total_tree_norm_sql2(pre0),
-    )
-    self.assertEqual(
-        updated_metrics_state['preconditioner_normsq'][1],
-        total_tree_norm_sql2(pre1),
-    )
-
-    self.assertEqual(
-        updated_metrics_state['semip_grad_normsq'][0],
-        total_tree_norm_sql2(semip_grad_0),
-    )
-    self.assertEqual(
-        updated_metrics_state['semip_grad_normsq'][1],
-        total_tree_norm_sql2(semip_grad_1),
     )
 
   def test_summarize(self):
