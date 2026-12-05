@@ -143,6 +143,7 @@ def _run(
     worker_id,
     training_metrics_config,
     callback_configs,
+    diagnostic_callback_configs,
     external_checkpoint_path,
     training_algorithm_name,
     checkpoint_ttl,
@@ -240,6 +241,7 @@ def _run(
             init_logger=init_logger,
             training_metrics_config=training_metrics_config,
             callback_configs=callback_configs,
+            diagnostic_callback_configs=diagnostic_callback_configs,
             external_checkpoint_path=external_checkpoint_path,
             dataset_meta_data=dataset_meta_data,
             loss_name=loss_name,
@@ -276,10 +278,8 @@ def main(unused_argv):
       config.hparam_overrides = config.hparam_overrides_json
 
 
-  if config.callback_configs:
-    callback_configs = config.callback_configs
-  else:  # If config.callback_configs is None, convert to empty list.
-    callback_configs = []
+  callback_configs = config.get('callback_configs') or []
+  diagnostic_callback_configs = config.get('diagnostic_callback_configs') or []
 
   checkpoint_steps = [int(s.strip()) for s in config.checkpoint_steps]
   eval_steps = [int(s.strip()) for s in config.eval_steps]
@@ -342,6 +342,7 @@ def main(unused_argv):
         worker_id=worker_id,
         training_metrics_config=config.training_metrics_config,
         callback_configs=callback_configs,
+        diagnostic_callback_configs=diagnostic_callback_configs,
         external_checkpoint_path=config.external_checkpoint_path,
         training_algorithm_name=config.training_algorithm,
         checkpoint_ttl=config.ttl,

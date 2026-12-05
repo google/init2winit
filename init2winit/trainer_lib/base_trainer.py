@@ -38,6 +38,19 @@ import orbax.checkpoint as ocp
 CHECKPOINT_TTL = 'ttl=180d'
 
 
+def _normalize_callback_configs(callback_configs):
+  """Normalizes callback configs to a list of config dicts."""
+  if callback_configs is None:
+    return []
+  if isinstance(callback_configs, (dict, config_dict.ConfigDict)):
+    # Wrap a single callback config dict (or ConfigDict) into a list.
+    # Workload definitions that set callback_configs as a bare dict have it
+    # automatically promoted to a ConfigDict by ml_collections, so we must
+    # handle both types here.
+    return [callback_configs]
+  return list(callback_configs)
+
+
 class BaseTrainer(metaclass=abc.ABCMeta):
   """Abstract parent class for all trainers."""
 
@@ -68,6 +81,7 @@ class BaseTrainer(metaclass=abc.ABCMeta):
       init_logger=None,
       training_metrics_config=None,
       callback_configs=None,
+      diagnostic_callback_configs=None,
       external_checkpoint_path=None,
       dataset_meta_data=None,
       loss_name=None,
@@ -129,9 +143,13 @@ class BaseTrainer(metaclass=abc.ABCMeta):
       init_logger: Used for black box initializers that have learning curves.
       training_metrics_config: Dict specifying the configuration of the
         training_metrics_grabber. Set to None to skip logging of advanced
-      callback_configs: List of configs specifying general callbacks to run
-        during the eval phase. Empty list means no callbacks are run. See
-        callbacks.py for details on what is expected in a config.
+      callback_configs: List of configs specifying eval callbacks to run during
+        the eval phase (always passed `eval_params`). Empty list or None means
+        no eval callbacks are run. See callbacks.py for details.
+      diagnostic_callback_configs: List of configs specifying diagnostic
+        callbacks to run at eval boundaries (always passed training
+        `self._params`). Empty list or None means no diagnostic callbacks are
+        run. See callbacks.py for details.
       external_checkpoint_path: (str) If this argument is set, we will load the
         optimizer_state, params, batch_stats, and training_metrics from the
         checkpoint at this location.
@@ -196,16 +214,12 @@ class BaseTrainer(metaclass=abc.ABCMeta):
     self._training_metrics_config = training_metrics_config
     self._xprof_steps = None
     self._xm_work_unit = None
-    if callback_configs is None:
-      self._callback_configs = []
-    elif isinstance(callback_configs, (dict, config_dict.ConfigDict)):
-      # Wrap a single callback config dict (or ConfigDict) into a list.
-      # Workload definitions that set callback_configs as a bare dict have it
-      # automatically promoted to a ConfigDict by ml_collections, so we must
-      # handle both types here.
-      self._callback_configs = [callback_configs]
-    else:
-      self._callback_configs = callback_configs
+    self._callback_configs = _normalize_callback_configs(callback_configs)
+    self._diagnostic_callback_configs = _normalize_callback_configs(
+        diagnostic_callback_configs
+    )
+    self._eval_callbacks = []
+    self._diagnostic_callbacks = []
     if external_checkpoint_path is not None:
       self._orbax_checkpoint_manager_external = ocp.CheckpointManager(
           external_checkpoint_path,
@@ -395,13 +409,15 @@ class BaseTrainer(metaclass=abc.ABCMeta):
   def _get_step_frequency(self, cur_step, start_step, start_time):
     return float(cur_step - start_step) / (time.time() - start_time)
 
-  def _setup_eval_callbacks(self, callback_rng):
-    """Sets up the eval callbacks."""
-    eval_callbacks = []
-    callback_rngs = jax.random.split(callback_rng, len(self._callback_configs))
-    for rng, config in zip(callback_rngs, self._callback_configs):
-      logging.info('Setting up eval callback: %s', config['callback_name'])
-      eval_callback = callbacks.get_callback(config['callback_name'])(
+  def _setup_callbacks(
+      self, callback_configs, callback_getter, callback_rng, kind
+  ):
+    """Instantiates callbacks from configs using `callback_getter`."""
+    callback_list = []
+    callback_rngs = jax.random.split(callback_rng, len(callback_configs))
+    for rng, config in zip(callback_rngs, callback_configs):
+      logging.info('Setting up %s callback: %s', kind, config['callback_name'])
+      callback = callback_getter(config['callback_name'])(
           self._model,
           self._params,
           self._batch_stats,
@@ -414,24 +430,50 @@ class BaseTrainer(metaclass=abc.ABCMeta):
           self._mesh,
           self.finalize_batch_fn,
       )
-      eval_callbacks.append(eval_callback)
-    return eval_callbacks
+      callback_list.append(callback)
+    return callback_list
 
-  def _run_eval_callbacks(self, report):
-    """Runs all registered evaluation callbacks and updates the report."""
-    for eval_callback in self._eval_callbacks:
-      callback_metrics = eval_callback.run_eval(
-          self._params,
+  def _setup_eval_callbacks(self, callback_rng):
+    """Sets up the eval callbacks."""
+    return self._setup_callbacks(
+        self._callback_configs,
+        callbacks.get_eval_callback,
+        callback_rng,
+        kind='eval',
+    )
+
+  def _setup_diagnostic_callbacks(self, callback_rng):
+    """Sets up the diagnostic callbacks."""
+    return self._setup_callbacks(
+        self._diagnostic_callback_configs,
+        callbacks.get_diagnostic_callback,
+        callback_rng,
+        kind='diagnostic',
+    )
+
+  def _run_callbacks(self, callback_list, params, report):
+    """Runs `callback_list` with `params` and merges metrics into `report`."""
+    for callback in callback_list:
+      callback_metrics = callback.run_eval(
+          params,
           self._batch_stats,
           self._optimizer_state,
           self._global_step,
       )
       if set(callback_metrics.keys()).intersection(set(report.keys())):
         raise ValueError(
-            'There was a collision between the callback'
+            'There was a collision between the callback '
             'metrics and the standard eval metrics keys'
         )
       report.update(callback_metrics)
+
+  def _run_eval_callbacks(self, report, eval_params):
+    """Runs all registered evaluation callbacks with `eval_params`."""
+    self._run_callbacks(self._eval_callbacks, eval_params, report)
+
+  def _run_diagnostic_callbacks(self, report):
+    """Runs all registered diagnostic callbacks with `self._params`."""
+    self._run_callbacks(self._diagnostic_callbacks, self._params, report)
 
   def _check_early_stopping(self, report):
     """Check if training should stop early."""
@@ -551,7 +593,8 @@ class BaseTrainer(metaclass=abc.ABCMeta):
         self.finalize_batch_fn,
         eval_rng=eval_rng,
     )
-    self._run_eval_callbacks(report)
+    self._run_eval_callbacks(report, eval_params)
+    self._run_diagnostic_callbacks(report)
     if save:
       self._save()
     steps_since_last_eval = self._global_step - self._prev_eval_step
@@ -698,7 +741,11 @@ class BaseTrainer(metaclass=abc.ABCMeta):
     gc.collect()
 
     self._dataset = self.setup_data_loader(data_rng, self._global_step)
-    self._eval_callbacks = self._setup_eval_callbacks(callback_rng)
+    eval_callback_rng, diagnostic_callback_rng = jax.random.split(callback_rng)
+    self._eval_callbacks = self._setup_eval_callbacks(eval_callback_rng)
+    self._diagnostic_callbacks = self._setup_diagnostic_callbacks(
+        diagnostic_callback_rng
+    )
     logging.info('Training state setup complete')
 
   def train(self):
