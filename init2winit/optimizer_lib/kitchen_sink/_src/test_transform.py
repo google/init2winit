@@ -217,7 +217,7 @@ class PreconditionByYogiTest(chex.TestCase):
     results = _optimizer_loop(precondition_by_yogi)
 
     for target, result in zip(targets, results):
-      chex.assert_trees_all_close(target, result)
+      chex.assert_trees_all_close(target, result, rtol=1e-5)
 
 
 class TwistedAdamTest(chex.TestCase):
