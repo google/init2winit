@@ -29,7 +29,7 @@ import orbax.checkpoint as ocp
 
 
 class GradientStatisticsCallback(base_callback.BaseCallBack):
-  """Runs evals on MT models with datasets/params different than in training."""
+  """Computes gradient statistics on training parameters."""
 
   def __init__(
       self,
