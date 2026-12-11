@@ -35,7 +35,15 @@ scalar metrics.
 
 
 class BaseCallBack:
-  """Base callback to specify the required API."""
+  """Base callback to specify the required API.
+
+  Attributes:
+    use_eval_params: If True, `BaseTrainer._run_eval_callbacks` passes
+      `eval_params` (e.g., EMA or averaged parameters when `eval_use_ema=True`)
+      to `run_eval` instead of training `self._params`.
+  """
+
+  use_eval_params = False
 
   def __init__(
       self,
