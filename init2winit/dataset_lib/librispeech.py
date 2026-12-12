@@ -141,7 +141,7 @@ def get_fake_batch(hps):
           (hps.batch_size, hps.max_input_length), dtype=hps.model_dtype
       ),
       'targets': np.ones(
-          (hps.batch_size, hps.max_target_length), dtype=hps.model_dtype
+          (hps.batch_size, hps.max_target_length), dtype=np.int32
       ),
       'target_paddings': np.ones(
           (hps.batch_size, hps.max_target_length), dtype=hps.model_dtype
