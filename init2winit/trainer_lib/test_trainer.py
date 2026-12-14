@@ -20,11 +20,14 @@ import itertools
 import os
 import shutil
 import tempfile
+from unittest import mock
 
 from absl import flags
 from absl.testing import absltest
 from absl.testing import parameterized
 from flax import linen as nn
+from init2winit import base_callback
+from init2winit import callbacks
 from init2winit import hyperparameters
 from init2winit import utils
 from init2winit.dataset_lib import data_utils
@@ -1200,6 +1203,159 @@ class TrainerTest(parameterized.TestCase):
         epoch_reports[-1][early_stopping_target_name],
         early_stopping_target_value,
     )
+
+  @parameterized.named_parameters(
+      ('eval_use_ema_true', True),
+      ('eval_use_ema_false', False),
+  )
+  def test_eval_callbacks_use_eval_params(self, eval_use_ema):
+    """Tests eval callback param routing through Trainer.train()."""
+    self.assertTrue(callbacks.get_callback('mt').use_eval_params)
+    self.assertFalse(
+        callbacks.get_callback('gradient_statistics').use_eval_params
+    )
+
+    recorded = {'eval': [], 'train': []}
+
+    class _RecordingCallback(base_callback.BaseCallBack):
+      """Records params and optimizer state passed to run_eval."""
+
+      key = ''
+
+      def run_eval(self, params, batch_stats, optimizer_state, global_step):
+        del batch_stats, global_step
+        recorded[self.key].append((
+            jax.device_get(params),
+            jax.device_get(optimizer_state),
+        ))
+        return {f'{self.key}_cb': 1.0}
+
+    class _EvalParamsCallback(_RecordingCallback):
+      use_eval_params = True
+      key = 'eval'
+
+    class _TrainParamsCallback(_RecordingCallback):
+      key = 'train'
+
+    rng = jax.random.PRNGKey(0)
+    batch_size = 8
+    inputs = np.array(
+        [[1.0, 0.0, -1.0, 0.5], [0.0, 1.0, 0.5, -1.0]] * 4,
+        dtype=np.float32,
+    )
+    targets = np.array([[1.0, 0.0], [0.0, 1.0]] * 4, dtype=np.float32)
+    batch = {
+        'inputs': inputs,
+        'targets': targets,
+        'weights': np.ones((batch_size,), dtype=np.float32),
+    }
+
+    def train_iterator_fn():
+      while True:
+        yield batch
+
+    def eval_epoch(num_batches=None):
+      for _ in range(num_batches or 1):
+        yield batch
+
+    dataset = Dataset(train_iterator_fn, eval_epoch, eval_epoch, eval_epoch)
+    hps = (
+        training_algorithm.OptaxTrainingAlgorithm.get_default_training_hparams()
+    )
+    hps.update(models.get_model_hparams('fully_connected'))
+    hps.update({
+        'batch_size': batch_size,
+        'hid_sizes': [4],
+        'kernel_scales': [1.0, 1.0],
+        'input_shape': (4,),
+        'output_shape': (2,),
+        'train_size': batch_size,
+        'valid_size': batch_size,
+        'test_size': batch_size,
+        'optimizer': 'kitchen_sink',
+        'lr_hparams': {'base_lr': 0.1, 'schedule': 'constant'},
+        'num_device_prefetches': 0,
+    })
+    hps.opt_hparams = config_dict.ConfigDict({
+        '0': {
+            'element': 'compute_params_ema_for_eval',
+            'hps': {'decay': 0.9, 'warmup': False},
+        },
+        '1': {
+            'element': 'polyak_hb',
+            'hps': {'decay': 0.0},
+        },
+    })
+    model = models.get_model('fully_connected')(
+        hps,
+        {'apply_one_hot_in_loss': False},
+        'cross_entropy',
+        'classification_metrics',
+    )
+    metrics_logger, init_logger = utils.set_up_loggers(self.test_dir)
+    callback_registry = {
+        'eval_cb': _EvalParamsCallback,
+        'train_cb': _TrainParamsCallback,
+    }
+    with mock.patch.object(
+        callbacks, 'get_callback', side_effect=callback_registry.__getitem__
+    ):
+      t = trainer.Trainer(
+          train_dir=self.test_dir,
+          model=model,
+          dataset_builder=lambda *unused_args, **unused_kwargs: dataset,
+          initializer=initializers.get_initializer('noop'),
+          num_train_steps=4,
+          hps=hps,
+          rng=rng,
+          eval_batch_size=batch_size,
+          eval_use_ema=eval_use_ema,
+          eval_num_batches=1,
+          test_num_batches=1,
+          eval_train_num_batches=1,
+          eval_frequency=2,
+          checkpoint_steps=[],
+          metrics_logger=metrics_logger,
+          init_logger=init_logger,
+          callback_configs=[
+              {'callback_name': 'eval_cb'},
+              {'callback_name': 'train_cb'},
+          ],
+      )
+      reports = list(t.train())
+
+    self.assertNotEmpty(reports)
+    self.assertEqual(reports[-1]['eval_cb'], 1.0)
+    self.assertEqual(reports[-1]['train_cb'], 1.0)
+    self.assertLen(recorded['eval'], len(reports))
+    self.assertLen(recorded['train'], len(reports))
+
+    eval_cb_params, opt_state = recorded['eval'][-1]
+    train_cb_params, _ = recorded['train'][-1]
+    ema_params = jax.device_get(
+        t.training_algorithm.get_ema_eval_params(opt_state, train_cb_params)
+    )
+
+    # Training updates move params away from their EMA so routing is testable.
+    max_ema_diff = max(
+        float(np.max(np.abs(a - b)))
+        for a, b in zip(
+            jax.tree.leaves(train_cb_params), jax.tree.leaves(ema_params)
+        )
+    )
+    self.assertGreater(max_ema_diff, 1e-4)
+
+    if eval_use_ema:
+      jax.tree.map(np.testing.assert_allclose, eval_cb_params, ema_params)
+      max_cb_diff = max(
+          float(np.max(np.abs(a - b)))
+          for a, b in zip(
+              jax.tree.leaves(eval_cb_params), jax.tree.leaves(train_cb_params)
+          )
+      )
+      self.assertGreater(max_cb_diff, 1e-4)
+    else:
+      jax.tree.map(np.testing.assert_allclose, eval_cb_params, train_cb_params)
 
 
 if __name__ == '__main__':
