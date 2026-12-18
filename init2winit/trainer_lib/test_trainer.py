@@ -47,6 +47,7 @@ import jax.random
 import jraph
 from ml_collections.config_dict import config_dict
 import numpy as np
+import optax
 import pandas
 import tensorflow.compat.v1 as tf  # importing this is needed for tfds mocking.
 import tensorflow_datasets as tfds
@@ -384,6 +385,57 @@ class TrainerTest(parameterized.TestCase):
         expected_ce_loss, evaluated_metrics['ce_loss'], places=4
     )
     self.assertEqual(16, evaluated_metrics['num_examples'])
+
+  def test_get_optimizer_state_sharding_optax_partition(self):
+    """Verifies get_optimizer_state_sharding handles optax.partition states."""
+    mesh = jax.sharding.Mesh(
+        mesh_utils.create_device_mesh(
+            (jax.device_count(),), devices=jax.devices()
+        ),
+        axis_names=('devices',),
+    )
+    emb_sharding = jax.NamedSharding(mesh, jax.P(None, 'devices'))
+    replicated_sharding = jax.NamedSharding(mesh, jax.P())
+    params = {
+        'embedding_table': np.zeros((4, 2), dtype=np.float32),
+        'Dense_0': {'kernel': np.zeros((2, 2), dtype=np.float32)},
+        'nested': {'embedding_table': np.zeros((4, 2), dtype=np.float32)},
+    }
+    params_sharding = {
+        'embedding_table': emb_sharding,
+        'Dense_0': {'kernel': replicated_sharding},
+        'nested': {'embedding_table': replicated_sharding},
+    }
+    tx = optax.partition(
+        {'muon': optax.sgd(1e-2), 'pair': optax.adam(1e-3)},
+        {
+            'embedding_table': 'pair',
+            'Dense_0': {'kernel': 'muon'},
+            'nested': {'embedding_table': 'pair'},
+        },
+    )
+    unreplicated_opt_state = jax.device_get(tx.init(params))
+
+    opt_sharding = trainer.get_optimizer_state_sharding(
+        params, params_sharding, unreplicated_opt_state, mesh
+    )
+
+    pair_adam_sharding = opt_sharding.inner_states['pair'].inner_state[0]
+    self.assertEqual(pair_adam_sharding.mu['embedding_table'], emb_sharding)
+    self.assertEqual(pair_adam_sharding.nu['embedding_table'], emb_sharding)
+    self.assertEqual(
+        pair_adam_sharding.mu['nested']['embedding_table'],
+        replicated_sharding,
+    )
+    self.assertEqual(pair_adam_sharding.count, replicated_sharding)
+
+    _, sharded_opt_state = data_utils.shard_pytree(
+        unreplicated_opt_state, mesh, opt_sharding
+    )
+    pair_adam_state = sharded_opt_state.inner_states['pair'].inner_state[0]
+    self.assertEqual(
+        pair_adam_state.mu['embedding_table'].sharding, emb_sharding
+    )
 
   def test_graph_model_trainer(self):
     """Tests that graph model training decreases loss."""
