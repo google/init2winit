@@ -529,7 +529,7 @@ class Wikitext103Transformer(BaseWorkload):
         batch = (batch_inputs, batch_targets, batch_weights)
 
         vmap_states, loss = self.train_step(
-            vmap_states, batch, schedules[:, global_step], dropout_rng
+            vmap_states, batch, schedules[:, global_step], dropout_rng  # pyrefly: ignore[bad-argument-type]
         )
         # TODO(kasimbeg): remove this after debugging
         if global_step % 100 == 0:
