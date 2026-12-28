@@ -1570,6 +1570,169 @@ class ModelsTest(parameterized.TestCase):
     self.assertEqual(actual_out_padding.dtype, expected_out_padding.dtype)
     np.testing.assert_array_equal(actual_out_padding, expected_out_padding)
 
+  @parameterized.named_parameters(
+      dict(testcase_name='fp32', dtype=jnp.float32, tol=1e-5),
+      dict(testcase_name='bf16', dtype=jnp.bfloat16, tol=2e-2),
+  )
+  def test_deepspeech_subsample_dense_equivalence(self, dtype, tol):
+    """Tests that DeepSpeech Subsample custom dot_general matches nn.Dense."""
+    batch_size = 2
+    input_length = 12
+    input_freq = 20
+    encoder_dim = 4
+    param_dtype = jnp.float32
+
+    x_key, init_key, bias_key, cot_key = jax.random.split(
+        jax.random.PRNGKey(0), 4
+    )
+    inputs = jax.random.normal(
+        x_key, (batch_size, input_length, input_freq), dtype=jnp.float32
+    )
+    paddings = jnp.array(
+        [
+            [0.0] * (input_length - 2) + [1.0] * 2,
+            [0.0] * (input_length // 2) + [1.0] * (input_length // 2),
+        ],
+        dtype=jnp.float32,
+    )
+
+    config = deepspeech.DeepspeechConfig(
+        encoder_dim=encoder_dim,
+        dtype=dtype,
+        param_dtype=param_dtype,
+        input_dropout_rate=0.0,
+    )
+    subsample = deepspeech.Subsample(config=config)
+    ref_subsample = _ReferenceDeepSpeechSubsample(config=config)
+
+    actual_vars = subsample.init(init_key, inputs, paddings, train=False)
+    ref_vars = ref_subsample.init(init_key, inputs, paddings, train=False)
+
+    # Verify Dense_0 parameter tree, 2D kernel shape, dtypes, and init values.
+    self.assertEqual(
+        jax.tree_util.tree_structure(actual_vars),
+        jax.tree_util.tree_structure(ref_vars),
+    )
+    self.assertEqual(
+        actual_vars['params']['Dense_0']['kernel'].shape,
+        ((input_freq // 4) * encoder_dim, encoder_dim),
+    )
+    for actual_leaf, ref_leaf in zip(
+        jax.tree_util.tree_leaves(actual_vars),
+        jax.tree_util.tree_leaves(ref_vars),
+        strict=True,
+    ):
+      self.assertEqual(actual_leaf.shape, ref_leaf.shape)
+      self.assertEqual(actual_leaf.dtype, ref_leaf.dtype)
+      np.testing.assert_array_equal(actual_leaf, ref_leaf)
+
+    # Use a non-zero Dense_0 bias to exercise full affine projection parity.
+    params = copy.deepcopy(actual_vars['params'])
+    params['Dense_0'] = dict(params['Dense_0'])
+    params['Dense_0']['bias'] = jax.random.normal(
+        bias_key, (encoder_dim,), dtype=param_dtype
+    )
+    variables = {'params': params}
+
+    actual_out, actual_pad = subsample.apply(
+        variables, inputs, paddings, train=False
+    )
+    expected_out, expected_pad = ref_subsample.apply(
+        variables, inputs, paddings, train=False
+    )
+
+    self.assertEqual(actual_out.shape, expected_out.shape)
+    self.assertEqual(actual_out.dtype, dtype)
+    np.testing.assert_array_equal(actual_pad, expected_pad)
+    np.testing.assert_allclose(
+        actual_out.astype(jnp.float32),
+        expected_out.astype(jnp.float32),
+        rtol=tol,
+        atol=tol,
+    )
+
+    cotangent = jax.random.normal(cot_key, expected_out.shape, dtype=dtype)
+    actual_grad_in, actual_grad_params = jax.grad(
+        lambda x, p: jnp.sum(
+            subsample.apply({'params': p}, x, paddings, train=False)[0].astype(
+                jnp.float32
+            )
+            * cotangent.astype(jnp.float32)
+        ),
+        argnums=(0, 1),
+    )(inputs, params)
+    expected_grad_in, expected_grad_params = jax.grad(
+        lambda x, p: jnp.sum(
+            ref_subsample.apply({'params': p}, x, paddings, train=False)[
+                0
+            ].astype(jnp.float32)
+            * cotangent.astype(jnp.float32)
+        ),
+        argnums=(0, 1),
+    )(inputs, params)
+
+    np.testing.assert_allclose(
+        actual_grad_in, expected_grad_in, rtol=tol, atol=tol
+    )
+    for actual_g, expected_g in zip(
+        jax.tree_util.tree_leaves(actual_grad_params),
+        jax.tree_util.tree_leaves(expected_grad_params),
+        strict=True,
+    ):
+      np.testing.assert_allclose(actual_g, expected_g, rtol=tol, atol=tol)
+
+
+class _ReferenceDeepSpeechSubsample(nn.Module):
+  """Reference DeepSpeech Subsample using default nn.Dense."""
+
+  config: deepspeech.DeepspeechConfig
+
+  @nn.compact
+  def __call__(self, inputs, output_paddings, train):
+    config = self.config
+    work_dtype = config.dtype if config.dtype is not None else inputs.dtype
+    outputs = jnp.expand_dims(inputs.astype(work_dtype), axis=-1)
+
+    outputs, output_paddings = deepspeech.Conv2dSubsampling(
+        encoder_dim=config.encoder_dim,
+        dtype=work_dtype,
+        param_dtype=config.param_dtype,
+        batch_norm_momentum=config.batch_norm_momentum,
+        batch_norm_epsilon=config.batch_norm_epsilon,
+        input_channels=1,
+        output_channels=config.encoder_dim,
+        enable_batchnorm=config.enable_subsampling_batchnorm,
+        enable_synced_batchnorm=config.enable_synced_batchnorm,
+        activation=config.activation,
+        name='input_conv',
+    )(outputs, output_paddings, train)
+
+    outputs, output_paddings = deepspeech.Conv2dSubsampling(
+        encoder_dim=config.encoder_dim,
+        dtype=work_dtype,
+        param_dtype=config.param_dtype,
+        batch_norm_momentum=config.batch_norm_momentum,
+        batch_norm_epsilon=config.batch_norm_epsilon,
+        input_channels=config.encoder_dim,
+        output_channels=config.encoder_dim,
+        enable_batchnorm=config.enable_subsampling_batchnorm,
+        enable_synced_batchnorm=config.enable_synced_batchnorm,
+        activation=config.activation,
+    )(outputs, output_paddings, train)
+
+    batch_size, subsampled_lengths, subsampled_dims, channels = outputs.shape
+    outputs = jnp.reshape(
+        outputs, (batch_size, subsampled_lengths, subsampled_dims * channels)
+    )
+    outputs = nn.Dense(
+        config.encoder_dim,
+        use_bias=True,
+        dtype=work_dtype,
+        param_dtype=config.param_dtype,
+        kernel_init=nn.initializers.xavier_uniform(),
+    )(outputs)
+    return outputs, output_paddings
+
 
 if __name__ == '__main__':
   absltest.main()

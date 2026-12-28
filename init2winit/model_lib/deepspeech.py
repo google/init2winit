@@ -191,6 +191,15 @@ class Subsample(nn.Module):
         dtype=work_dtype,
         param_dtype=config.param_dtype,
         kernel_init=nn.initializers.xavier_uniform(),
+        dot_general=lambda lhs, rhs, _, precision=None: jax.lax.dot_general(
+            jnp.reshape(
+                lhs,
+                (batch_size, subsampled_lengths, subsampled_dims, channels),
+            ),
+            jnp.reshape(rhs, (subsampled_dims, channels, config.encoder_dim)),
+            (((2, 3), (0, 1)), ((), ())),
+            precision=precision,
+        ),
     )(outputs)
 
     outputs = nn.Dropout(
